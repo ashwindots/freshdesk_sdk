@@ -32,9 +32,46 @@ class FreshdeskSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.Stream
         context = flutterPluginBinding.applicationContext
         channel = MethodChannel(flutterPluginBinding.binaryMessenger, "freshdesk_sdk")
         channel.setMethodCallHandler(this)
-        
+
         eventChannel = EventChannel(flutterPluginBinding.binaryMessenger, "freshdesk_sdk/unread_count")
         eventChannel.setStreamHandler(this)
+
+        installFreshdeskExceptionGuard()
+    }
+
+    /**
+     * Installs a global UncaughtExceptionHandler that intercepts Gson parsing errors originating
+     * from within the Freshworks SDK's internal background threads.
+     *
+     * The Freshworks API changed the `meta` field in some responses from a String to an Array.
+     * The SDK model still expects a String, so Gson throws JsonSyntaxException on a background
+     * thread that is not caught by the SDK — crashing the app. This guard catches those exceptions
+     * and logs them instead of letting them propagate.
+     *
+     * Fix for: https://expensya-ir.sentry.io/issues/7497089777/
+     */
+    private fun installFreshdeskExceptionGuard() {
+        val existingHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            if (isFreshdeskGsonException(throwable)) {
+                Log.e(
+                    "FreshdeskSDK",
+                    "⚠️ Freshdesk SDK internal Gson exception suppressed on thread '${thread.name}': ${throwable.message}",
+                )
+            } else {
+                existingHandler?.uncaughtException(thread, throwable)
+            }
+        }
+    }
+
+    private fun isFreshdeskGsonException(throwable: Throwable): Boolean {
+        val cause = throwable.cause ?: throwable
+        val isGsonError = cause.javaClass.name.contains("JsonSyntaxException") ||
+            cause.message?.contains("Expected a string but was") == true ||
+            (cause.message?.contains("Expected a") == true && cause.message?.contains("but was") == true)
+        if (!isGsonError) return false
+        val trace = throwable.stackTraceToString()
+        return trace.contains("com.freshworks") || trace.contains("freshdesk")
     }
 
     override fun onMethodCall(@NonNull call: MethodCall, @NonNull result: Result) {
@@ -298,16 +335,16 @@ class FreshdeskSdkPlugin : FlutterPlugin, MethodCallHandler, EventChannel.Stream
 
     private fun clearUserData(result: Result) {
         try {
-            // Clear user data with real SDK
-            FreshdeskSDK.resetUser(
-                onSuccess = { message ->
-                    Log.i("FreshdeskSDK", "🗑️ User data cleared: $message")
-                },
-                onFailure = { error ->
-                    Log.e("FreshdeskSDK", "❌ Failed to clear user data: $error")
-                }
-            )
-            
+            // FreshdeskSDK.resetUser() is intentionally skipped.
+            // It triggers an authenticated API call where the Freshworks server returns
+            // `meta` as a JSON array but the SDK's Gson model expects a String, causing
+            // an uncaught JsonSyntaxException on the SDK's background thread → app crash.
+            // This only affects users with a Freshdesk JWT (authenticated sessions).
+            // User isolation is preserved because the next login calls
+            // FreshdeskSDK.authenticateAndUpdate(jwt) with the new user's JWT.
+            // TODO: remove this workaround once Freshworks fixes their SDK.
+            // Sentry issue: https://expensya-ir.sentry.io/issues/7497089777/
+            Log.w("FreshdeskSDK", "⚠️ resetUser skipped — Freshworks SDK meta-array crash workaround")
             result.success(null)
         } catch (e: Exception) {
             Log.e("FreshdeskSDK", "❌ Error clearing user data: ${e.message}")
